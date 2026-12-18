@@ -19,7 +19,7 @@ MEDIA_WORDS = ("DESTINATION", "CONSTRUCTION", "PROPERTY VIEWS", "VIDEO", "CREATI
 AGENT_ONLY_SHEETS = {"DOCS", "EMAAR BRAND", "CAMPAIGNS"}
 URL_RE = re.compile(r"https?://\S+")
 
-CACHE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "emaar_cache.json")
+CACHE_FILE = os.path.join(os.environ.get("DATA_DIR", "data"), "emaar_cache.json")
 
 
 def to_direct(url: str) -> str:

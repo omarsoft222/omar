@@ -1,0 +1,15 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "emaar-bot"
+version = "1.0.0"
+requires-python = ">=3.10"
+dependencies = ["python-telegram-bot[job-queue]==21.6", "openpyxl", "requests"]
+
+[project.scripts]
+emaar-bot = "bot:main"
+
+[tool.setuptools]
+py-modules = ["bot", "texts", "emaar_data"]

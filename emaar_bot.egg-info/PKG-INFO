@@ -1,0 +1,7 @@
+Metadata-Version: 2.4
+Name: emaar-bot
+Version: 1.0.0
+Requires-Python: >=3.10
+Requires-Dist: python-telegram-bot[job-queue]==21.6
+Requires-Dist: openpyxl
+Requires-Dist: requests

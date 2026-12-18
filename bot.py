@@ -38,7 +38,6 @@ def load_env(path=".env"):
                 os.environ.setdefault(k.strip(), v.strip())
 
 
-os.chdir(os.path.dirname(os.path.abspath(__file__)))
 load_env()
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "")
 ADMIN_IDS = {int(x) for x in re.findall(r"\d+", os.environ.get("ADMIN_IDS", ""))}
@@ -46,7 +45,7 @@ SHEET_URL = os.environ.get("SHEET_URL", "")
 WHATSAPP = re.sub(r"\D", "", os.environ.get("WHATSAPP", ""))
 SHARE_PACK_WITH_CLIENTS = os.environ.get("SHARE_PACK_WITH_CLIENTS", "false").lower() == "true"
 
-DATA_DIR = "data"
+DATA_DIR = os.environ.get("DATA_DIR", "data")
 USERS_FILE = os.path.join(DATA_DIR, "users.json")
 LEADS_FILE = os.path.join(DATA_DIR, "leads.csv")
 PAGE = 20
