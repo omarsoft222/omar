@@ -375,6 +375,8 @@ async def got_purpose(update: Update, ctx):
 
     # notify the agent
     digits = re.sub(r"\D", "", lead["phone"])
+    if digits.startswith("00"):
+        digits = digits[2:]
     msg = (f"{'🔥 عميل راجع' if repeat else '🆕 ليد جديد'} – إعمار\n\n"
            f"👤 {lead['name']}  (@{u.username or '—'})\n📱 {lead['phone']}\n"
            f"💰 {lead['budget']}\n🎯 {lead['purpose']}\n🌐 {lang}\n"
