@@ -53,6 +53,7 @@ NAME, PHONE, BUDGET, PURPOSE = range(4)
 
 logging.basicConfig(format="%(asctime)s %(levelname)s %(message)s", level=logging.INFO)
 log = logging.getLogger("emaar-bot")
+logging.getLogger("httpx").setLevel(logging.WARNING)  # never print the token in logs
 os.makedirs(DATA_DIR, exist_ok=True)
 
 DATA = {"communities": []}
@@ -483,6 +484,7 @@ def build_app():
         },
         fallbacks=[CommandHandler(["cancel", "start"], cancel)],
         conversation_timeout=1800,
+        per_message=False,
     )
     app.add_handler(lead_conv)
     app.add_handler(CommandHandler("start", start))
