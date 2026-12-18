@@ -321,8 +321,14 @@ async def got_phone(update: Update, ctx):
         if len(re.sub(r"\D", "", phone)) < 8:
             await update.message.reply_text(t("bad_phone", lang))
             return PHONE
-    if not phone.startswith("+"):
-        phone = "+" + phone
+    if phone.startswith("+"):
+        phone = phone[1:]
+    phone = re.sub(r"\D", "", phone)
+    if phone.startswith("00"):
+        phone = phone[2:]
+    elif phone.startswith("0"):
+        phone = "971" + phone[1:]  # local UAE number like 05x
+    phone = "+" + phone
     ctx.user_data["lead"]["phone"] = phone
     await update.message.reply_text("👍", reply_markup=ReplyKeyboardRemove())
     return await ask_budget(update, ctx)
