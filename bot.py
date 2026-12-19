@@ -13,7 +13,7 @@ import re
 import time
 from urllib.parse import quote
 
-from telegram import (InlineKeyboardButton as B, InlineKeyboardMarkup as KB, KeyboardButton,
+from telegram import (BotCommand, BotCommandScopeChat, InlineKeyboardButton as B, InlineKeyboardMarkup as KB, KeyboardButton,
                       ReplyKeyboardMarkup, ReplyKeyboardRemove, Update)
 from telegram.constants import ParseMode
 from telegram.ext import (Application, CallbackQueryHandler, CommandHandler, ContextTypes,
@@ -101,6 +101,14 @@ def is_admin(uid):
     return uid in ADMIN_IDS
 
 
+def admin_only(fn):
+    async def wrap(update: Update, ctx):
+        if not is_admin(update.effective_user.id):
+            return
+        return await fn(update, ctx)
+    return wrap
+
+
 def save_lead(row):
     new = not os.path.exists(LEADS_FILE)
     with open(LEADS_FILE, "a", newline="", encoding="utf-8-sig") as f:
@@ -124,7 +132,14 @@ def wa_url(lang, project=""):
 def main_menu_kb(uid):
     lang = lang_of(uid)
     sub = get_user(uid).get("subscribed")
-    return KB([
+    top = []
+    rec = recent_projects(uid) if is_admin(uid) else []
+    if rec:
+        (ci, pi), name = rec[0]
+        top.append([B(f"📌 كمّل على: {name}", callback_data=f"p:{ci}:{pi}")])
+        if len(rec) > 1:
+            top.append([B("🕘 آخر المشاريع", callback_data="recent")])
+    return KB(top + [
         [B(t("btn_comms", lang), callback_data="comms")],
         [B(t("btn_search", lang), callback_data="search")],
         [B(t("btn_sub_off" if sub else "btn_sub_on", lang), callback_data="sub")],
@@ -190,6 +205,8 @@ async def start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             ctx.user_data["pending_project"] = (ci, pi)
         except Exception:
             pass
+    if get_user(u.id).get("lang") and not ctx.args:
+        return await menu(update, ctx)
     await update.effective_chat.send_message(t("choose_lang", "ar") + "\n" + t("choose_lang", "en"),
                                              reply_markup=lang_kb())
 
@@ -257,6 +274,7 @@ async def show_project(update: Update, ctx, ci, pi):
     c = DATA["communities"][ci]
     p = c["projects"][pi]
     text = t("project_card", lang, p=p["name"], c=c["name"], l=", ".join(p["langs"]) or "English")
+    remember_project(uid, ci, pi)
     rows = []
     if is_admin(uid):
         text += f"\n\n🔗 Deep link: <code>?start=p_{ci}_{pi}</code>\n📂 <b>ملفات المشروع</b> 👇"
@@ -271,8 +289,7 @@ async def show_project(update: Update, ctx, ci, pi):
 
 
 # ---------- project files (agent pack folders) ----------
-NODES = {}          # short id -> {"href", "name", "parent", "ci", "pi"}
-_node_ids = {}      # href -> short id
+NODES_FILE = os.path.join(DATA_DIR, "nodes.json")
 MAX_SEND = 48 * 1024 * 1024
 ICONS = [("brochure", "📘"), ("fact", "📋"), ("payment", "💳"), ("floor", "📐"), ("plan", "📐"),
          ("map", "🗺"), ("master", "🗺"), ("image", "🖼"), ("render", "🖼"), ("photo", "🖼"),
@@ -281,16 +298,35 @@ FILE_ICONS = [(".pdf", "📕"), (".mp4", "🎬"), (".mov", "🎬"), (".jpg", "�
               (".png", "🖼"), (".zip", "🗜"), (".xls", "📊"), (".doc", "📝")]
 
 
+def _load_nodes():
+    try:
+        with open(NODES_FILE, encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+
+NODES = _load_nodes()   # short id -> {"href", "name", "is_dir", "bytes", "parent", "ci", "pi"}
+_node_ids = {v["href"]: k for k, v in NODES.items()}
+
+
 def node_id(href, **meta):
     nid = _node_ids.get(href)
-    if not nid:
-        nid = format(len(NODES) + 1, "x")
-        _node_ids[href] = nid
-        NODES[nid] = dict(href=href, **meta)
+    if nid:
+        NODES[nid].update(meta)
+        return nid
+    nid = format(len(NODES) + 1, "x")
+    _node_ids[href] = nid
+    NODES[nid] = dict(href=href, **meta)
+    try:
+        with open(NODES_FILE, "w", encoding="utf-8") as f:
+            json.dump(NODES, f, ensure_ascii=False)
+    except Exception as e:
+        log.warning("could not save nodes: %s", e)
     return nid
 
 
-def item_label(item):
+def item_label(item, short=False):
     name = item["name"]
     low = name.lower()
     if item["is_dir"]:
@@ -308,49 +344,89 @@ async def list_items(href):
         return None
 
 
-async def folder_rows(href, ci, pi, parent=None):
+def _pair(buttons):
+    return [buttons[i:i + 2] for i in range(0, len(buttons), 2)]
+
+
+async def folder_rows(href, ci, pi, parent=None, dirs_only=False, current=None):
     items = await list_items(href)
     if items is None:
         return [[B("⚠️ ما قدرت أفتح المجلد – افتحه من دروب بوكس", url=href)]]
-    rows, row = [], []
+    dirs, files = [], []
     for it in items[:40]:
+        if dirs_only and not it["is_dir"]:
+            continue
         nid = node_id(it["href"], name=it["name"], is_dir=it["is_dir"], bytes=it["bytes"],
                       parent=parent, ci=ci, pi=pi)
-        btn = B(item_label(it)[:60], callback_data=("d:" if it["is_dir"] else "x:") + nid)
+        label = item_label(it)
         if it["is_dir"]:
-            row.append(btn)
-            if len(row) == 2:
-                rows.append(row)
-                row = []
+            if nid == current:
+                label = "✅ " + it["name"]
+            dirs.append(B(label[:60], callback_data="d:" + nid))
         else:
-            if row:
-                rows.append(row)
-                row = []
-            rows.append([btn])
-    if row:
-        rows.append(row)
-    return rows
+            files.append([B(label[:60], callback_data="x:" + nid)])
+    return files + _pair(dirs)
+
+
+async def project_tabs(ci, pi, current=None):
+    """The project's top-level folders as tabs, so you can jump between them from anywhere."""
+    p = DATA["communities"][ci]["projects"][pi]
+    return await folder_rows(p["url"], ci, pi, dirs_only=True, current=current)
+
+
+def nav_row(ci, pi, back=None):
+    row = []
+    if back:
+        row.append(B("⬅️ رجوع", callback_data=back))
+    row.append(B("🏢 المشروع", callback_data=f"p:{ci}:{pi}"))
+    row.append(B("🏠 القائمة", callback_data="menu"))
+    return row
+
+
+def top_folder(nid):
+    """Walk up to the project's top-level folder this node sits in."""
+    while nid and NODES.get(nid, {}).get("parent"):
+        nid = NODES[nid]["parent"]
+    return nid
+
+
+async def folder_view(nid):
+    node = NODES[nid]
+    ci, pi = node["ci"], node["pi"]
+    c = DATA["communities"][ci]
+    p = c["projects"][pi]
+    rows = await folder_rows(node["href"], ci, pi, parent=nid)
+    rows.append([B("🗜 نزّل المجلد كامل (ZIP)", url=dropbox_list.direct(node["href"]))])
+    tabs = await project_tabs(ci, pi, current=top_folder(nid))
+    if tabs:
+        rows.append([B("──── مجلدات المشروع ────", callback_data="noop")])
+        rows += tabs
+    rows.append(nav_row(ci, pi, f"d:{node['parent']}" if node.get("parent") else None))
+    text = (f"🏢 <b>{p['name']}</b> – {c['name']}\n📂 <b>{node['name']}</b>\n\n"
+            "اضغط على أي ملف وببعتلك ياه هون، بتقدر تعمله Forward للعميل مباشرة 👇")
+    return text, KB(rows)
+
+
+def _valid(node):
+    try:
+        DATA["communities"][node["ci"]]["projects"][node["pi"]]
+        return True
+    except Exception:
+        return False
 
 
 async def open_folder(update: Update, ctx):
     uid = update.effective_user.id
     if not is_admin(uid):
         return await update.callback_query.answer()
-    node = NODES.get(update.callback_query.data.split(":")[1])
-    if not node:
+    nid = update.callback_query.data.split(":")[1]
+    node = NODES.get(nid)
+    if not node or not _valid(node):
         await update.callback_query.answer("افتح المشروع من جديد 🙏", show_alert=True)
         return
-    await update.callback_query.answer("⏳")
-    nid = _node_ids[node["href"]]
-    c = DATA["communities"][node["ci"]]
-    p = c["projects"][node["pi"]]
-    rows = await folder_rows(node["href"], node["ci"], node["pi"], parent=nid)
-    rows.append([B("🗜 نزّل المجلد كامل (ZIP)", url=dropbox_list.direct(node["href"]))])
-    back = f"d:{node['parent']}" if node.get("parent") else f"p:{node['ci']}:{node['pi']}"
-    rows.append([B("⬅️ رجوع", callback_data=back), B("🏢 المشروع", callback_data=f"p:{node['ci']}:{node['pi']}")])
-    text = (f"🏢 <b>{p['name']}</b> – {c['name']}\n📂 <b>{node['name']}</b>\n\n"
-            "اضغط على أي ملف وببعتلك ياه هون، بتقدر تعمله Forward للعميل مباشرة 👇")
-    await edit_or_send(update, text, KB(rows))
+    remember_project(uid, node["ci"], node["pi"])
+    text, kb = await folder_view(nid)
+    await edit_or_send(update, text, kb)
 
 
 def _download(url):
@@ -364,29 +440,92 @@ async def send_file(update: Update, ctx):
     if not is_admin(uid):
         return await update.callback_query.answer()
     node = NODES.get(update.callback_query.data.split(":")[1])
-    if not node:
+    if not node or not _valid(node):
         await update.callback_query.answer("افتح المشروع من جديد 🙏", show_alert=True)
         return
+    ci, pi = node["ci"], node["pi"]
+    p = DATA["communities"][ci]["projects"][pi]
+    parent = node.get("parent")
+    folder_name = NODES[parent]["name"] if parent in NODES else ""
+    # tabs under the file: stay inside the same project
+    rows = await project_tabs(ci, pi, current=top_folder(parent) if parent else None)
+    rows.append(nav_row(ci, pi, f"d:{parent}" if parent else None))
+    kb = KB(rows)
+    caption = f"🏢 {p['name']}" + (f" · 📂 {folder_name}" if folder_name else "")
     url = dropbox_list.direct(node["href"])
     size = dropbox_list.human_size(node.get("bytes") or 0)
     if (node.get("bytes") or 0) > MAX_SEND:
         await update.callback_query.answer()
+        rows.insert(0, [B("⬇️ تحميل الملف", url=url)])
         await update.effective_chat.send_message(
-            f"📦 <b>{node['name']}</b> ({size})\nالملف أكبر من حد تيليجرام (50MB)، هاد رابط التحميل المباشر:",
-            parse_mode=ParseMode.HTML,
-            reply_markup=KB([[B("⬇️ تحميل", url=url)]]))
+            f"📦 <b>{node['name']}</b> ({size})\n{caption}\n\nالملف أكبر من حد تيليجرام (50MB)، نزّله من الزر 👇",
+            parse_mode=ParseMode.HTML, reply_markup=KB(rows))
         return
     await update.callback_query.answer("⏳ عم نزّل الملف…")
     note = await update.effective_chat.send_message(f"⏳ عم بجهّز <b>{node['name']}</b> ({size})…",
                                                     parse_mode=ParseMode.HTML)
     try:
         data = await asyncio.to_thread(_download, url)
-        await update.effective_chat.send_document(io.BytesIO(data), filename=node["name"],
-                                                  read_timeout=300, write_timeout=300)
+        await update.effective_chat.send_document(io.BytesIO(data), filename=node["name"], caption=caption,
+                                                  reply_markup=kb, read_timeout=300, write_timeout=300)
         await note.delete()
     except Exception as e:
         log.warning("send file failed %s: %s", node["name"], e)
-        await note.edit_text(f"ما زبط الإرسال، هاد الرابط المباشر:\n{url}")
+        rows.insert(0, [B("⬇️ تحميل الملف", url=url)])
+        await note.edit_text(f"ما زبط الإرسال، نزّله من الزر 👇\n{caption}", reply_markup=KB(rows))
+
+
+async def noop(update: Update, ctx):
+    await update.callback_query.answer()
+
+
+# ---------- remember the project you're working on ----------
+def remember_project(uid, ci, pi):
+    c = DATA["communities"][ci]
+    key = {"c": c["name"], "p": c["projects"][pi]["name"]}
+    recent = [r for r in get_user(uid).get("recent", []) if r != key]
+    save_user(uid, recent=[key] + recent[:5])
+
+
+def find_project(key):
+    for ci, c in enumerate(DATA["communities"]):
+        if c["name"] == key.get("c"):
+            for pi, p in enumerate(c["projects"]):
+                if p["name"] == key.get("p"):
+                    return ci, pi
+    return None
+
+
+def recent_projects(uid):
+    out = []
+    for key in get_user(uid).get("recent", []):
+        hit = find_project(key)
+        if hit:
+            out.append((hit, key["p"]))
+    return out
+
+
+async def show_recent(update: Update, ctx):
+    uid = update.effective_user.id
+    rows = [[B(f"📌 {name}", callback_data=f"p:{ci}:{pi}")] for (ci, pi), name in recent_projects(uid)]
+    rows.append([B("🏠 القائمة", callback_data="menu")])
+    await edit_or_send(update, "🕘 آخر المشاريع اللي فتحتها 👇", KB(rows))
+
+
+async def cmd_last(update: Update, ctx):
+    rec = recent_projects(update.effective_user.id)
+    if not rec:
+        return await update.message.reply_text("لسا ما فتحت أي مشروع. اكتب اسم المشروع 🔎")
+    (ci, pi), _ = rec[0]
+    await show_project(update, ctx, ci, pi)
+
+
+@admin_only
+async def cmd_update(update: Update, ctx):
+    await update.message.reply_text("🔄 عم حدّث البوت لآخر نسخة… ارجع بعد دقيقة واكتب /start")
+    log.info("restart requested by admin to pull the latest version")
+    await asyncio.sleep(1)
+    os._exit(1)  # Railway restarts the service, which reinstalls the latest code from GitHub
 
 
 async def search_prompt(update: Update, ctx):
@@ -531,12 +670,6 @@ async def cancel(update: Update, ctx):
 
 
 # ---------- admin ----------
-def admin_only(fn):
-    async def wrap(update: Update, ctx):
-        if not is_admin(update.effective_user.id):
-            return
-        return await fn(update, ctx)
-    return wrap
 
 
 @admin_only
@@ -610,7 +743,21 @@ async def refresh_job(ctx):
 
 
 def build_app():
-    app = Application.builder().token(BOT_TOKEN).build()
+    async def post_init(app):
+        base = [BotCommand("start", "ابدأ | Start"), BotCommand("menu", "القائمة | Menu"),
+                BotCommand("cancel", "إلغاء | Cancel")]
+        admin = base + [BotCommand("last", "📌 آخر مشروع اشتغلت عليه"),
+                        BotCommand("pack", "🔑 روابط الباكجات"), BotCommand("leads", "📩 ملف الليدز"),
+                        BotCommand("broadcast", "📣 رسالة للمشتركين"), BotCommand("stats", "📊 أرقام"),
+                        BotCommand("reload", "♻️ تحديث بيانات إعمار"), BotCommand("update", "🔄 تحديث البوت")]
+        try:
+            await app.bot.set_my_commands(base)
+            for aid in ADMIN_IDS:
+                await app.bot.set_my_commands(admin, scope=BotCommandScopeChat(aid))
+        except Exception as e:
+            log.warning("set commands failed: %s", e)
+
+    app = Application.builder().token(BOT_TOKEN).post_init(post_init).build()
     lead_conv = ConversationHandler(
         entry_points=[CallbackQueryHandler(lead_start, pattern=r"^lead:")],
         states={
@@ -640,6 +787,10 @@ def build_app():
     app.add_handler(CallbackQueryHandler(project_cb, pattern=r"^p:\d+:\d+$"))
     app.add_handler(CallbackQueryHandler(open_folder, pattern=r"^d:[0-9a-f]+$"))
     app.add_handler(CallbackQueryHandler(send_file, pattern=r"^x:[0-9a-f]+$"))
+    app.add_handler(CallbackQueryHandler(show_recent, pattern=r"^recent$"))
+    app.add_handler(CallbackQueryHandler(noop, pattern=r"^noop$"))
+    app.add_handler(CommandHandler("last", cmd_last))
+    app.add_handler(CommandHandler("update", cmd_update))
     app.add_handler(CallbackQueryHandler(search_prompt, pattern=r"^search$"))
     app.add_handler(CallbackQueryHandler(toggle_sub, pattern=r"^sub$"))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, free_text))
