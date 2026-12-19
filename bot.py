@@ -25,6 +25,7 @@ import io
 import requests
 
 import dropbox_list
+import inventory
 import emaar_data
 from texts import BUDGETS, t as _t
 
@@ -139,6 +140,8 @@ def main_menu_kb(uid):
         top.append([B(f"📌 كمّل على: {name}", callback_data=f"p:{ci}:{pi}")])
         if len(rec) > 1:
             top.append([B("🕘 آخر المشاريع", callback_data="recent")])
+    if is_admin(uid):
+        top.append([B(f"🏘 مخزوني ({inventory.count()})", callback_data="inv")])
     return KB(top + [
         [B(t("btn_comms", lang), callback_data="comms")],
         [B(t("btn_search", lang), callback_data="search")],
@@ -538,10 +541,15 @@ async def free_text(update: Update, ctx):
         return await start(update, ctx)
     lang = lang_of(uid)
     hits = search(update.message.text)
+    inv_rows = inventory.search_rows(update.message.text) if is_admin(uid) else []
+    if inv_rows and not hits:
+        inv_rows.append([B(t("btn_menu", lang), callback_data="menu")])
+        return await update.message.reply_text("🏘 من مخزونك 👇", reply_markup=KB(inv_rows))
     if not hits:
         return await update.message.reply_text(t("search_none", lang), reply_markup=main_menu_kb(uid))
     rows = [[B(f"{DATA['communities'][ci]['projects'][pi]['name']} · {DATA['communities'][ci]['name']}",
                callback_data=f"p:{ci}:{pi}")] for ci, pi in hits]
+    rows = inv_rows + rows
     rows.append([B(t("btn_menu", lang), callback_data="menu")])
     await update.message.reply_text(t("search_found", lang), reply_markup=KB(rows))
 
@@ -746,7 +754,7 @@ def build_app():
     async def post_init(app):
         base = [BotCommand("start", "ابدأ | Start"), BotCommand("menu", "القائمة | Menu"),
                 BotCommand("cancel", "إلغاء | Cancel")]
-        admin = base + [BotCommand("last", "📌 آخر مشروع اشتغلت عليه"),
+        admin = base + [BotCommand("last", "📌 آخر مشروع اشتغلت عليه"), BotCommand("inv", "🏘 مخزوني"),
                         BotCommand("pack", "🔑 روابط الباكجات"), BotCommand("leads", "📩 ملف الليدز"),
                         BotCommand("broadcast", "📣 رسالة للمشتركين"), BotCommand("stats", "📊 أرقام"),
                         BotCommand("reload", "♻️ تحديث بيانات إعمار"), BotCommand("update", "🔄 تحديث البوت")]
@@ -790,7 +798,9 @@ def build_app():
     app.add_handler(CallbackQueryHandler(show_recent, pattern=r"^recent$"))
     app.add_handler(CallbackQueryHandler(noop, pattern=r"^noop$"))
     app.add_handler(CommandHandler("last", cmd_last))
+    inventory.setup(app, is_admin=is_admin, edit_or_send=edit_or_send, data_dir=DATA_DIR, whatsapp=WHATSAPP)
     app.add_handler(CommandHandler("update", cmd_update))
+    app.add_handler(CommandHandler("inv", inventory.show_inventory))
     app.add_handler(CallbackQueryHandler(search_prompt, pattern=r"^search$"))
     app.add_handler(CallbackQueryHandler(toggle_sub, pattern=r"^sub$"))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, free_text))
