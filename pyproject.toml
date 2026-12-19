@@ -12,4 +12,4 @@ dependencies = ["python-telegram-bot[job-queue]==21.6", "openpyxl", "requests"]
 emaar-bot = "bot:main"
 
 [tool.setuptools]
-py-modules = ["bot", "texts", "emaar_data"]
+py-modules = ["bot", "texts", "emaar_data", "dropbox_list"]

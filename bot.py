@@ -19,6 +19,12 @@ from telegram.constants import ParseMode
 from telegram.ext import (Application, CallbackQueryHandler, CommandHandler, ContextTypes,
                           ConversationHandler, MessageHandler, filters)
 
+import asyncio
+import io
+
+import requests
+
+import dropbox_list
 import emaar_data
 from texts import BUDGETS, t as _t
 
@@ -251,14 +257,136 @@ async def show_project(update: Update, ctx, ci, pi):
     c = DATA["communities"][ci]
     p = c["projects"][pi]
     text = t("project_card", lang, p=p["name"], c=c["name"], l=", ".join(p["langs"]) or "English")
+    rows = []
     if is_admin(uid):
-        text += f"\n\n🔑 <b>Agent pack:</b> {p['url']}\n🔗 Deep link: <code>?start=p_{ci}_{pi}</code>"
-    kb = KB([
+        text += f"\n\n🔗 Deep link: <code>?start=p_{ci}_{pi}</code>\n📂 <b>ملفات المشروع</b> 👇"
+        rows += await folder_rows(p["url"], ci, pi)
+        rows.append([B("🌐 افتح الباكج على دروب بوكس", url=p["url"])])
+    rows += [
         [B(t("btn_get", lang), callback_data=f"lead:{ci}:{pi}")],
         [B(t("btn_whatsapp", lang), url=wa_url(lang, p["name"]))],
         [B(t("btn_back", lang), callback_data=f"c:{ci}:{pi // PAGE}"), B(t("btn_menu", lang), callback_data="menu")],
-    ])
-    await edit_or_send(update, text, kb)
+    ]
+    await edit_or_send(update, text, KB(rows))
+
+
+# ---------- project files (agent pack folders) ----------
+NODES = {}          # short id -> {"href", "name", "parent", "ci", "pi"}
+_node_ids = {}      # href -> short id
+MAX_SEND = 48 * 1024 * 1024
+ICONS = [("brochure", "📘"), ("fact", "📋"), ("payment", "💳"), ("floor", "📐"), ("plan", "📐"),
+         ("map", "🗺"), ("master", "🗺"), ("image", "🖼"), ("render", "🖼"), ("photo", "🖼"),
+         ("video", "🎬"), ("mood", "🎨"), ("one", "📄"), ("price", "💰"), ("view", "🏙")]
+FILE_ICONS = [(".pdf", "📕"), (".mp4", "🎬"), (".mov", "🎬"), (".jpg", "🖼"), (".jpeg", "🖼"),
+              (".png", "🖼"), (".zip", "🗜"), (".xls", "📊"), (".doc", "📝")]
+
+
+def node_id(href, **meta):
+    nid = _node_ids.get(href)
+    if not nid:
+        nid = format(len(NODES) + 1, "x")
+        _node_ids[href] = nid
+        NODES[nid] = dict(href=href, **meta)
+    return nid
+
+
+def item_label(item):
+    name = item["name"]
+    low = name.lower()
+    if item["is_dir"]:
+        icon = next((i for k, i in ICONS if k in low), "📁")
+        return f"{icon} {name}"
+    icon = next((i for k, i in FILE_ICONS if low.endswith(k)), "📄")
+    return f"{icon} {name} · {dropbox_list.human_size(item['bytes'])}"
+
+
+async def list_items(href):
+    try:
+        return await asyncio.to_thread(dropbox_list.list_folder, href)
+    except Exception as e:
+        log.warning("dropbox listing failed for %s: %s", href, e)
+        return None
+
+
+async def folder_rows(href, ci, pi, parent=None):
+    items = await list_items(href)
+    if items is None:
+        return [[B("⚠️ ما قدرت أفتح المجلد – افتحه من دروب بوكس", url=href)]]
+    rows, row = [], []
+    for it in items[:40]:
+        nid = node_id(it["href"], name=it["name"], is_dir=it["is_dir"], bytes=it["bytes"],
+                      parent=parent, ci=ci, pi=pi)
+        btn = B(item_label(it)[:60], callback_data=("d:" if it["is_dir"] else "x:") + nid)
+        if it["is_dir"]:
+            row.append(btn)
+            if len(row) == 2:
+                rows.append(row)
+                row = []
+        else:
+            if row:
+                rows.append(row)
+                row = []
+            rows.append([btn])
+    if row:
+        rows.append(row)
+    return rows
+
+
+async def open_folder(update: Update, ctx):
+    uid = update.effective_user.id
+    if not is_admin(uid):
+        return await update.callback_query.answer()
+    node = NODES.get(update.callback_query.data.split(":")[1])
+    if not node:
+        await update.callback_query.answer("افتح المشروع من جديد 🙏", show_alert=True)
+        return
+    await update.callback_query.answer("⏳")
+    nid = _node_ids[node["href"]]
+    c = DATA["communities"][node["ci"]]
+    p = c["projects"][node["pi"]]
+    rows = await folder_rows(node["href"], node["ci"], node["pi"], parent=nid)
+    rows.append([B("🗜 نزّل المجلد كامل (ZIP)", url=dropbox_list.direct(node["href"]))])
+    back = f"d:{node['parent']}" if node.get("parent") else f"p:{node['ci']}:{node['pi']}"
+    rows.append([B("⬅️ رجوع", callback_data=back), B("🏢 المشروع", callback_data=f"p:{node['ci']}:{node['pi']}")])
+    text = (f"🏢 <b>{p['name']}</b> – {c['name']}\n📂 <b>{node['name']}</b>\n\n"
+            "اضغط على أي ملف وببعتلك ياه هون، بتقدر تعمله Forward للعميل مباشرة 👇")
+    await edit_or_send(update, text, KB(rows))
+
+
+def _download(url):
+    r = requests.get(url, timeout=180, headers={"User-Agent": dropbox_list.UA})
+    r.raise_for_status()
+    return r.content
+
+
+async def send_file(update: Update, ctx):
+    uid = update.effective_user.id
+    if not is_admin(uid):
+        return await update.callback_query.answer()
+    node = NODES.get(update.callback_query.data.split(":")[1])
+    if not node:
+        await update.callback_query.answer("افتح المشروع من جديد 🙏", show_alert=True)
+        return
+    url = dropbox_list.direct(node["href"])
+    size = dropbox_list.human_size(node.get("bytes") or 0)
+    if (node.get("bytes") or 0) > MAX_SEND:
+        await update.callback_query.answer()
+        await update.effective_chat.send_message(
+            f"📦 <b>{node['name']}</b> ({size})\nالملف أكبر من حد تيليجرام (50MB)، هاد رابط التحميل المباشر:",
+            parse_mode=ParseMode.HTML,
+            reply_markup=KB([[B("⬇️ تحميل", url=url)]]))
+        return
+    await update.callback_query.answer("⏳ عم نزّل الملف…")
+    note = await update.effective_chat.send_message(f"⏳ عم بجهّز <b>{node['name']}</b> ({size})…",
+                                                    parse_mode=ParseMode.HTML)
+    try:
+        data = await asyncio.to_thread(_download, url)
+        await update.effective_chat.send_document(io.BytesIO(data), filename=node["name"],
+                                                  read_timeout=300, write_timeout=300)
+        await note.delete()
+    except Exception as e:
+        log.warning("send file failed %s: %s", node["name"], e)
+        await note.edit_text(f"ما زبط الإرسال، هاد الرابط المباشر:\n{url}")
 
 
 async def search_prompt(update: Update, ctx):
@@ -380,9 +508,10 @@ async def got_purpose(update: Update, ctx):
     msg = (f"{'🔥 عميل راجع' if repeat else '🆕 ليد جديد'} – إعمار\n\n"
            f"👤 {lead['name']}  (@{u.username or '—'})\n📱 {lead['phone']}\n"
            f"💰 {lead['budget']}\n🎯 {lead['purpose']}\n🌐 {lang}\n"
-           f"🏢 <b>{p['name']}</b> – {c['name']}\n\n🔑 Agent pack: {p['url']}")
+           f"🏢 <b>{p['name']}</b> – {c['name']}")
     akb = KB([[B("💬 WhatsApp", url=f"https://wa.me/{digits}"),
-               B("✉️ Telegram", url=f"tg://user?id={u.id}")]])
+               B("✉️ Telegram", url=f"tg://user?id={u.id}")],
+              [B("📂 ملفات المشروع", callback_data=f"p:{lead['ci']}:{lead['pi']}")]])
     for aid in ADMIN_IDS:
         try:
             await ctx.bot.send_message(aid, msg, reply_markup=akb, parse_mode=ParseMode.HTML,
@@ -509,6 +638,8 @@ def build_app():
     app.add_handler(CallbackQueryHandler(comms, pattern=r"^comms$"))
     app.add_handler(CallbackQueryHandler(community, pattern=r"^c:\d+:\d+$"))
     app.add_handler(CallbackQueryHandler(project_cb, pattern=r"^p:\d+:\d+$"))
+    app.add_handler(CallbackQueryHandler(open_folder, pattern=r"^d:[0-9a-f]+$"))
+    app.add_handler(CallbackQueryHandler(send_file, pattern=r"^x:[0-9a-f]+$"))
     app.add_handler(CallbackQueryHandler(search_prompt, pattern=r"^search$"))
     app.add_handler(CallbackQueryHandler(toggle_sub, pattern=r"^sub$"))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, free_text))
